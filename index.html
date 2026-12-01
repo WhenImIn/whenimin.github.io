@@ -500,9 +500,9 @@
 
 <script>
 /* ===== Settings ===== */
-// The sheet's ID, encrypted with the staff passcode. Set it with set-passcode.js (kept out of Git).
+// The sheets' IDs (one per rota year), encrypted with the staff passcode. Set them with set-passcode.js (kept out of Git).
 const LOCK = {"salt":"/aiRKdYccOX8htYL/67v3A==","iv":"cDhNL3o4EQy+hOQO","data":"kuM3fNnug9/g/bqgiLqAcoGYXPLK3N8JAzSwEyzguTleCUQJLbgbFb4F+umcqXM4dA==","iter":600000};
-let SHEET_ID = null;
+let SHEET_IDS = [];
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 const AUTO_REFRESH_MIN = 5;
 // The sheet doesn't always separate these teams, so these people are always placed here
@@ -601,12 +601,18 @@ function guessYear(mIdx, dowLabel){
   const want = DOW_MAP[clean(dowLabel).slice(0,3).toLowerCase()];
   const cy = new Date().getFullYear();
   if (want === undefined) return cy;
-  for (const y of [cy, cy-1, cy+1]) if (new Date(y, mIdx, 1).getDay() === want) return y;
+  // nearest years first; within two years either side a month's first weekday never repeats
+  for (const y of [cy, cy+1, cy-1, cy+2, cy-2]) if (new Date(y, mIdx, 1).getDay() === want) return y;
   return cy;
 }
 
+// The row of day numbers ("1st", "2nd"…) starts the grid; the weekday names sit just above it.
+// Most tabs put the month name beside the day numbers, some beside the weekdays.
+const dayRowIndex = rows => rows.slice(0, 4).findIndex(r => parseInt(clean(r[2]), 10) === 1);
+
 function parseMonth(name, mIdx, rows){
-  const dowRow = rows[0] || [], dayRow = rows[1] || [];
+  const di = Math.max(1, dayRowIndex(rows));
+  const dowRow = rows[di - 1] || [], dayRow = rows[di] || [];
   const year = guessYear(mIdx, dowRow[2]);
   // map columns -> dates; a drop in day number means we've spilled into next month
   const cols = []; let monthOff = 0, last = 0;
@@ -619,9 +625,9 @@ function parseMonth(name, mIdx, rows){
   }
   const isHeading = (nm, hrs) => nm && !hrs && /(team|lifeguards|staff)$/i.test(nm);
   // the sections this month's sheet actually has
-  const headings = new Set(rows.slice(2).filter(r => isHeading(clean(r[0]), clean(r[1]))).map(r => clean(r[0]).toLowerCase()));
+  const headings = new Set(rows.slice(di + 1).filter(r => isHeading(clean(r[0]), clean(r[1]))).map(r => clean(r[0]).toLowerCase()));
   const teams = []; let team = null;
-  for (let r = 2; r < rows.length; r++){
+  for (let r = di + 1; r < rows.length; r++){
     const row = rows[r], nm = canonical(clean(row[0])), hrs = clean(row[1]);
     const cells = cols.map(col => clean(row[col.c]));
     // section headings are rows like "Clean Team" / "Lifeguards" with no contract hours
@@ -657,14 +663,25 @@ let byDate = new Map();      // dateKey -> [{team, name, value}]
 let teamNotes = new Map();   // dateKey -> [{team, note}]
 let staffList = [];          // [{name, teams:[...], hours}]
 
-async function fetchMonth(name){
-  const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&headers=0&sheet=${encodeURIComponent(name)}&_=${Date.now()}`;
+async function fetchMonth(sheetId, name){
+  const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&headers=0&sheet=${encodeURIComponent(name)}&_=${Date.now()}`;
   const res = await fetch(url, {cache:'no-store'});
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const rows = parseCSV(await res.text());
-  // Google silently returns the first tab if a name doesn't exist — check it's really this month
-  if (clean(rows[1] && rows[1][0]).toLowerCase() !== name.toLowerCase()) return null;
-  return parseMonth(name, MONTHS.indexOf(name), rows);
+  if (dayRowIndex(rows) < 0) return null;
+  const m = parseMonth(name, MONTHS.indexOf(name), rows);
+  // Google silently returns the first tab if a name doesn't exist, so note whether the tab names this month
+  m.labelled = rows.slice(0, 3).some(r => clean(r[0]).toLowerCase() === name.toLowerCase());
+  return m;
+}
+
+// A tab whose label is wrong (e.g. March's tab still saying "February") is kept only if its dates
+// fit that month exactly in the same year as the sheet's correctly labelled tabs.
+function trustedMonths(sheetMonths){
+  const years = sheetMonths.filter(m => m.labelled).map(m => m.year);
+  const sheetYear = years.sort((a, b) => years.filter(y => y === b).length - years.filter(y => y === a).length)[0];
+  return sheetMonths.filter(m => m.labelled || (m.year === sheetYear &&
+    m.cols.filter(c => !c.spill).length === new Date(m.year, m.mIdx + 1, 0).getDate()));
 }
 
 function index(){
@@ -696,16 +713,19 @@ function index(){
 
 let loading = false;
 async function load(){
-  if (loading || !SHEET_ID) return; loading = true;
+  if (loading || !SHEET_IDS.length) return; loading = true;
   $('#refreshIcon').classList.add('spin');
   $('#status').textContent = 'Updating…';
   try {
-    const results = await Promise.allSettled(MONTHS.map(fetchMonth));
-    const months = results.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
-    if (!months.length){
-      const failed = results.find(r => r.status === 'rejected');
+    // every month tab of every year's sheet, in sheet order
+    const perSheet = await Promise.all(SHEET_IDS.map(id => Promise.allSettled(MONTHS.map(n => fetchMonth(id, n)))));
+    const found = perSheet.flatMap(results => trustedMonths(results.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value)));
+    if (!found.length){
+      const failed = perSheet.flat().find(r => r.status === 'rejected');
       throw new Error(failed ? failed.reason.message : 'No month tabs found');
     }
+    // the same month in two sheets: the earlier sheet in the list wins
+    const months = [...new Map(found.reverse().map(m => [`${m.year}-${m.mIdx}`, m])).values()];
     months.sort((a,b) => a.year - b.year || a.mIdx - b.mIdx);
     data.months = months;
     index();
@@ -916,7 +936,8 @@ function renderMe(){
     }
     html += `</div>`;
   }
-  html += `<p class="foot">The rota runs to ${esc(rotaEnd().toLocaleDateString(undefined, {day:'numeric', month:'long'}))}.</p>`;
+  const end = rotaEnd();
+  html += `<p class="foot">The rota runs to ${esc(end.toLocaleDateString(undefined, end.getFullYear() === t0.getFullYear() ? {day:'numeric', month:'long'} : {day:'numeric', month:'long', year:'numeric'}))}.</p>`;
   body.innerHTML = html;
   $('#showRest').onchange = e => { store.set('rota.showRest', e.target.checked ? '1' : '0'); renderMe(); };
 }
@@ -1059,7 +1080,7 @@ function renderDay(){
 function renderMonths(){
   const cur = today0();
   $('#months').innerHTML = data.months.map((m, i) =>
-    `<button data-i="${i}" aria-pressed="${i === rotaMonth}" class="${m.mIdx === cur.getMonth() && m.year === cur.getFullYear() ? 'cur' : ''}">${esc(m.name)}</button>`).join('');
+    `<button data-i="${i}" aria-pressed="${i === rotaMonth}" class="${m.mIdx === cur.getMonth() && m.year === cur.getFullYear() ? 'cur' : ''}">${esc(m.name)}${m.year !== cur.getFullYear() ? ` ’${String(m.year).slice(2)}` : ''}</button>`).join('');
   const on = $('#months [aria-pressed="true"]');
   if (on) on.scrollIntoView({block:'nearest', inline:'center'});
 }
@@ -1193,13 +1214,13 @@ const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const unb64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
 
 // The key is remembered on this device (never the passcode). A new passcode means a new salt, so old keys stop working.
-// What the passcode unlocks: the sheet ID (stored as JSON; older versions stored the bare ID)
+// What the passcode unlocks: the sheet IDs (JSON {sheets: [...]}; older versions stored {sheet} or the bare ID)
 function applySecret(s){
   if (s.startsWith('{')){
     const o = JSON.parse(s);
-    SHEET_ID = o.sheet;
+    SHEET_IDS = o.sheets || [o.sheet];
   } else {
-    SHEET_ID = s;
+    SHEET_IDS = [s];
   }
 }
 async function openWithKey(rawKey){
@@ -1257,7 +1278,7 @@ $('#lockForm').addEventListener('submit', async e => {
 });
 $('#lockBtn').onclick = () => {
   store.set('rota.key', '');
-  SHEET_ID = null;
+  SHEET_IDS = [];
   showLock('Locked on this device.');
 };
 
